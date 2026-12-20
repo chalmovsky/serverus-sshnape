@@ -10,13 +10,17 @@ Fresh VPS, one command, done. A few minutes later it's locked down and ready for
 curl -sLO https://raw.githubusercontent.com/chalmovsky/serverus-sshnape/main/serverus-sshnape.sh && chmod +x serverus-sshnape.sh && ./serverus-sshnape.sh <ip>
 ```
 
-You type the root password once. That's the last time you'll ever need it.
+You type the root password once, or paste the SSH key your provider set the server up with. That's the last time you'll need either.
+
+Not root? Put the user in front: `./serverus-sshnape.sh deploy@<ip>`. More in [Getting in](#getting-in).
 
 ## What it does
 
-- Generates an ed25519 SSH key and installs it on the server
+- Gets in with the account's password or an SSH key you paste, as root or as a user with sudo
+- Keeps one SSH key for the server: a new ed25519 key, or the one you pasted
 - Verifies the key works before changing anything
 - Disables password login, root is key-only
+- Optional: creates a user with sudo for you and turns SSH login for root off altogether
 - Overrides the provider sshd drop-ins that keep password login on
 - Checks the effective sshd config before restarting sshd
 - Locks the root password
@@ -42,9 +46,64 @@ Then connect with:
 ssh root@<ip>
 ```
 
+or `ssh deploy@<ip>`, if that is who you set it up as.
+
 For Debian 12+ servers. Ubuntu works but is not recommended. Run it from macOS or Linux.
 
-Safe to re-run: firewall rules you added yourself are kept. Reinstalled the server? Run it again and pick "start fresh" - it forgets the old key and the old host key for you.
+Safe to re-run: a key that still gets in is used without a question, and firewall rules you added yourself are kept. Reinstalled the server? Run it again and pick "start fresh" - it forgets the old key and the old host key for you.
+
+## Getting in
+
+The script has to get in once, as an account that is already on the server. It asks how:
+
+- **With the password.** Typed once. The script makes an ed25519 key for this server and installs it.
+- **With an SSH key you already have.** For a server your provider set up with your key and no password. Paste the private key, everything from `-----BEGIN` to `-----END`. Nothing shows as you paste. The script tries the key on the server first and saves it only if it gets in.
+
+Either way there is one key per server, in `~/.ssh/vps_<ip>`, readable only by you, and an entry in `~/.ssh/config` that makes `ssh <user>@<ip>` use it. Back it up: it is the only way in.
+
+About a pasted key:
+
+- A key with a passphrase is saved without it. You type the passphrase once, when asked. The key has to work with nobody there to type it, like the keys the script makes.
+- A different key already saved for that server is moved to `~/.ssh/vps_<ip>.backup.<time>`, not deleted.
+- Paste something that is no private key, or a key the server doesn't know, and nothing is saved or changed.
+
+No question at all when ssh already gets in with a key of yours, from ssh-agent or `~/.ssh/id_ed25519`: the server's own key is added next to it. And when the server takes no passwords, the script goes straight to the paste.
+
+### As a user that is not root
+
+```bash
+./serverus-sshnape.sh deploy@<ip>
+```
+
+`deploy` has to be on the server already and be allowed to use sudo. The script does all its work through sudo. If sudo wants a password it asks for it, hidden. The password goes over the SSH connection with the script, never in a command line, and is stored nowhere.
+
+It then asks whether to turn off SSH login for root. The default is yes: you don't log in as root, so nobody should. Say no if something else still does, like a deploy tool that connects as root.
+
+### A user instead of root
+
+Logging in as root, the script asks: "Create a user to use instead of root?" Say yes and give it a name, like `deploy`:
+
+- The user gets the same key and full sudo rights.
+- You pick a sudo password or press Enter for none. None means sudo asks for nothing, as for the default user of a cloud image. A password also lets the user log in on your provider's web console.
+- The script logs in as the new user and runs sudo before going on. Only when both work is root turned away. If either fails it stops, and root logs in as before.
+- Root can then no longer log in over SSH, with any key. You connect with `ssh deploy@<ip>` and get a root shell with `sudo -i`.
+
+A name that is already on the server works too: that user gets the key and sudo.
+
+### Running it again
+
+`./serverus-sshnape.sh <ip>` logs in as whoever it logged in as last time. It reads that from its entry in `~/.ssh/config`, so it still gets in after root login is off. On another machine, or to switch user, write `user@<ip>`.
+
+Nothing is asked twice without need: a saved key that gets in is used, and root login that is off stays off. A sudo password is asked for on every run.
+
+To let root log in again, on the server:
+
+```bash
+sudo sed -i 's/^PermitRootLogin no/PermitRootLogin prohibit-password/' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/00-hardening.conf
+sudo systemctl restart ssh
+```
+
+Then answer n when the next run asks about root. Root still needs a key in `/root/.ssh/authorized_keys`; it has one if you first ran the script as root.
 
 ## Alerts on your phone
 
@@ -179,7 +238,9 @@ Without a tunnel, the reverse proxy is the one thing that answers on 80 and 443.
 
 ## Lost your key
 
-Boot the server into your provider's rescue mode, mount the disk and add a new key to `/root/.ssh/authorized_keys`. The provider's web console won't do: no account has a password to log in with.
+Boot the server into your provider's rescue mode, mount the disk and add a new key to `/root/.ssh/authorized_keys`, or to `/home/<user>/.ssh/authorized_keys` if you log in as a user.
+
+The provider's web console only helps if your user has a sudo password: log in there with it and add the key. Root's password is locked, and a user without a password can't log in on a console.
 
 ## License
 

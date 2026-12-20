@@ -3,13 +3,15 @@
 # =============================================================================
 # Serverus SSHnape - secure a VPS with one command
 # =============================================================================
-# Usage: ./serverus-sshnape.sh <ip-or-domain>
+# Usage: ./serverus-sshnape.sh <ip-or-domain>           log in as root
+#        ./serverus-sshnape.sh <user>@<ip-or-domain>    log in as a user with sudo
 #
 # For Debian servers (12 or newer). Ubuntu works but is not recommended. This script will:
-#   1. Create an SSH key for this server
-#   2. Copy it to the server (prompts for password once)
-#   3. Remember the server's key in ~/.ssh/config, so `ssh root@<ip>` works
-#   4. Harden SSH (disable password auth, root is key-only)
+#   1. Get in with the account's password, or with an SSH key you paste
+#   2. Keep one SSH key for this server: a new one, or the one you pasted
+#   3. Remember the server's key in ~/.ssh/config, so `ssh <user>@<ip>` works
+#   4. Harden SSH (disable password auth, root is key-only). Logging in as root,
+#      it offers to create a user with sudo; root then can't log in at all
 #   5. Setup UFW firewall, including the Docker bypass fix
 #   6. Install and configure Fail2ban, with week-long bans for repeat offenders
 #   7. Setup time sync
@@ -60,7 +62,8 @@ print_error() {
 # Validate arguments
 # -----------------------------------------------------------------------------
 usage() {
-    echo "Usage: ./serverus-sshnape.sh <ip-or-domain>"
+    echo "Usage: ./serverus-sshnape.sh [user@]<ip-or-domain>"
+    echo "Without user@ it logs in as root, or as the user it logged in as last time."
     echo "Everything else is asked along the way."
 }
 
@@ -91,16 +94,51 @@ if [ -z "$SERVER" ]; then
     exit 1
 fi
 
-# The script always connects as root, so just the address
+# user@address logs in as that user, who needs sudo there. Just the address:
+# root, or whoever this script logged in as last time (looked up below).
+LOGIN_USER=""
+if [[ "$SERVER" == *@* ]]; then
+    LOGIN_USER="${SERVER%@*}"
+    SERVER="${SERVER##*@}"
+    if ! [[ "$LOGIN_USER" =~ ^[A-Za-z_][A-Za-z0-9_.-]*$ ]]; then
+        usage
+        print_error "Not a user name: $LOGIN_USER"
+        exit 1
+    fi
+fi
+
 if ! [[ "$SERVER" =~ ^[A-Za-z0-9]([A-Za-z0-9._:-]*[A-Za-z0-9])?$ ]]; then
     usage
-    print_error "Not an address: $SERVER (the IP or domain only, without root@)"
+    print_error "Not an address: $SERVER (an IP or domain, with or without user@ in front)"
     exit 1
 fi
 
-# Create a safe name for the SSH key (replace dots and special chars)
+# Create a safe name for the SSH key (replace dots and special chars). One key
+# per server, whoever you log in as.
 KEY_NAME="vps_$(echo "$SERVER" | sed 's/[^a-zA-Z0-9]/_/g')"
 KEY_PATH="$HOME/.ssh/${KEY_NAME}"
+
+# The block this script keeps in ~/.ssh/config says who it logged in as last
+# time. Once root login is off, a plain re-run still knows how to get in.
+SSH_CONFIG="$HOME/.ssh/config"
+BEGIN_MARKER="# BEGIN serverus-sshnape: $SERVER"
+END_MARKER="# END serverus-sshnape: $SERVER"
+SAVED_USERS=""
+if [ -f "$SSH_CONFIG" ]; then
+    SAVED_USERS=$(awk -v begin="$BEGIN_MARKER" -v end="$END_MARKER" '
+        $0 == begin { inblock = 1; next }
+        $0 == end { inblock = 0 }
+        inblock && $1 == "Match" && $2 == "host" && $4 == "user" { print $5; exit }' "$SSH_CONFIG")
+    [[ "$SAVED_USERS" =~ ^[A-Za-z_][A-Za-z0-9_.,-]*$ ]] || SAVED_USERS=""
+fi
+if [ -z "$LOGIN_USER" ]; then
+    LOGIN_USER="${SAVED_USERS%%,*}"
+    LOGIN_USER="${LOGIN_USER:-root}"
+    if [ "$LOGIN_USER" != root ]; then
+        echo "Logging in as $LOGIN_USER, as last time. As someone else: ./serverus-sshnape.sh user@$SERVER"
+        echo ""
+    fi
+fi
 
 # Reuse one TCP connection for every check we make. Without this the script
 # opens a fresh connection per step and trips the very `ufw limit 22/tcp` rule
@@ -109,11 +147,24 @@ KEY_PATH="$HOME/.ssh/${KEY_NAME}"
 # unix socket limit on macOS.
 SSH_MUX=(-o ControlMaster=auto -o "ControlPath=$HOME/.ssh/.serverus-sshnape-%C" -o ControlPersist=120)
 
+# Every user we opened a shared connection as: root, then the user made for you
+MUX_USERS="$LOGIN_USER"
+# What the terminal was like before a hidden paste, to put it back
+TTY_STATE=""
+
 close_mux() {
-    ssh "${SSH_MUX[@]}" -O exit "root@$SERVER" 2>/dev/null || true
+    local mux_user
+    for mux_user in $MUX_USERS; do
+        ssh "${SSH_MUX[@]}" -O exit "$mux_user@$SERVER" 2>/dev/null || true
+    done
     rm -f "$HOME"/.ssh/.serverus-sshnape-* 2>/dev/null || true
 }
-trap close_mux EXIT
+
+cleanup() {
+    [ -z "$TTY_STATE" ] || stty "$TTY_STATE" 2>/dev/null || true
+    close_mux
+}
+trap cleanup EXIT
 
 mkdir -p "$HOME/.ssh"
 chmod 700 "$HOME/.ssh"
@@ -258,14 +309,13 @@ fi
 
 
 # -----------------------------------------------------------------------------
-# Generate SSH key
+# SSH key
 # -----------------------------------------------------------------------------
 print_step "Key"
 
 # Everything this machine remembers about the server: every known_hosts line
 # for it (all key types, hashed entries, [ip]:port entries from a custom SSH
-# port) and every key file for it, including .backup copies older versions of
-# this script left behind.
+# port) and every key file for it, including .backup copies.
 forget_server() {
     local port
     ssh-keygen -R "$SERVER" >/dev/null 2>&1 || true
@@ -275,31 +325,53 @@ forget_server() {
     rm -f "$KEY_PATH" "${KEY_PATH}.pub" "$KEY_PATH".backup.* "${KEY_PATH}".pub.backup.*
 }
 
+make_key() {
+    ssh-keygen -t ed25519 -f "$KEY_PATH" -N "" -C "serverus-sshnape-$SERVER" -q
+}
+
+# Runs a command on the server over the shared connection, as who we log in as
+ssh_login() {
+    ssh -i "$KEY_PATH" "${SSH_MUX[@]}" -o PasswordAuthentication=no -o ConnectTimeout=10 "$LOGIN_USER@$SERVER" "$@"
+}
+
 # One look at the server before any question is asked. It tells us whether the
 # key we already have still gets in, and whether the server's host key changed.
 # BatchMode stops at the host key check or at auth, so this never prompts.
 PROBE_ARGS=(-o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10)
 [ -f "$KEY_PATH" ] && PROBE_ARGS+=(-i "$KEY_PATH" -o IdentitiesOnly=yes)
 PROBE_STATUS=0
-PROBE_OUTPUT=$(ssh "${PROBE_ARGS[@]}" "root@$SERVER" true 2>&1) || PROBE_STATUS=$?
+PROBE_OUTPUT=$(ssh "${PROBE_ARGS[@]}" "$LOGIN_USER@$SERVER" true 2>&1) || PROBE_STATUS=$?
 
+# How we get in:
+#   saved     the key from an earlier run still logs in, nothing to ask
+#   agent     no key for this server yet, but ssh got in with a key of yours
+#   password  the account's password, typed once
+#   paste     an SSH key you already have, pasted
+# The last two are a question further down.
+GET_IN=""
 key_choice=""
-if [ -f "$KEY_PATH" ]; then
+if [ -f "$KEY_PATH" ] && [ "$PROBE_STATUS" -eq 0 ]; then
+    GET_IN="saved"
+    print_success "Key: $KEY_PATH"
+elif [ -f "$KEY_PATH" ]; then
     echo "Key exists at $KEY_PATH."
+    if echo "$PROBE_OUTPUT" | grep -q "Permission denied"; then
+        echo "$LOGIN_USER@$SERVER does not accept it."
+    fi
     echo "  a) Reuse it"
     echo "  b) Start fresh (reinstalled server): delete every key for $SERVER"
-    echo "     ($KEY_PATH, .pub, old .backup copies), remove every $SERVER line"
-    echo "     from ~/.ssh/known_hosts, make a new key"
+    echo "     ($KEY_PATH, .pub, old .backup copies) and remove every $SERVER"
+    echo "     line from ~/.ssh/known_hosts"
     while [ "$key_choice" != "a" ] && [ "$key_choice" != "b" ]; do
         read -rp "a or b: " key_choice
         key_choice=$(echo "$key_choice" | tr 'AB' 'ab')
     done
-    # The key still gets in, so this server was not reinstalled. Password login
-    # is off there: delete the key and the new one can't be installed either.
-    if [ "$key_choice" = "b" ] && [ "$PROBE_STATUS" -eq 0 ]; then
-        print_warning "This key still logs in to $SERVER, so the server was not reinstalled."
-        echo "  Password login is off on a hardened server. Without this key, and with no"
-        echo "  other key of yours on the server, there is no way back in."
+    # Refused rather than unknown: the server showed the host key we know, so
+    # it was not reinstalled. The key may still be how another user gets in.
+    if [ "$key_choice" = "b" ] && echo "$PROBE_OUTPUT" | grep -q "Permission denied"; then
+        print_warning "$SERVER shows the same host key as last time, so it was not reinstalled."
+        echo "  If this key is how another user gets in there (root?) and password login is"
+        echo "  off, deleting it can leave you with no way back in."
         read -rp "Delete it anyway? (y/n): " delete_anyway
         if [ "$delete_anyway" != "y" ] && [ "$delete_anyway" != "Y" ]; then
             key_choice="a"
@@ -307,14 +379,12 @@ if [ -f "$KEY_PATH" ]; then
     fi
     if [ "$key_choice" = "b" ]; then
         forget_server
-        ssh-keygen -t ed25519 -f "$KEY_PATH" -N "" -C "serverus-sshnape-$SERVER" -q
-        print_success "New key: $KEY_PATH (old keys and known_hosts lines removed)"
+        print_success "Old keys and known_hosts lines for $SERVER removed"
     else
         print_success "Key: $KEY_PATH"
     fi
-else
-    ssh-keygen -t ed25519 -f "$KEY_PATH" -N "" -C "serverus-sshnape-$SERVER" -q
-    print_success "Key: $KEY_PATH"
+elif [ "$PROBE_STATUS" -eq 0 ]; then
+    GET_IN="agent"
 fi
 
 # -----------------------------------------------------------------------------
@@ -337,28 +407,202 @@ if [ "$key_choice" != "b" ] && echo "$PROBE_OUTPUT" | grep -q "REMOTE HOST IDENT
 fi
 
 # -----------------------------------------------------------------------------
-# Copy SSH key to server
+# Get in: the password, or an SSH key you already have
 # -----------------------------------------------------------------------------
-echo "Root password (asked once):"
+if [ -z "$GET_IN" ]; then
+    # A refusal lists what the server takes: "Permission denied (publickey)".
+    # No password in the list: asking for one would be pointless.
+    AUTH_LIST=$(echo "$PROBE_OUTPUT" | grep -oE 'Permission denied \([^)]*\)' | head -1)
+    if [ -n "$AUTH_LIST" ] && ! echo "$AUTH_LIST" | grep -qE 'password|keyboard-interactive'; then
+        echo "$LOGIN_USER@$SERVER takes SSH keys only, no password."
+        if [ "$LOGIN_USER" = root ]; then
+            echo "Root login turned off there? Then stop here (Ctrl-C) and log in as your user:"
+            echo "  ./serverus-sshnape.sh user@$SERVER"
+        fi
+        GET_IN="paste"
+    else
+        echo "How do you get in as $LOGIN_USER@$SERVER?"
+        echo "  a) With the password of $LOGIN_USER"
+        echo "  b) With an SSH key you already have: you paste the private key"
+        get_choice=""
+        while [ "$get_choice" != "a" ] && [ "$get_choice" != "b" ]; do
+            read -rp "a or b: " get_choice
+            get_choice=$(echo "$get_choice" | tr 'AB' 'ab')
+        done
+        GET_IN="password"
+        [ "$get_choice" = "a" ] || GET_IN="paste"
+    fi
+fi
 
-set +e
-COPY_OUTPUT=$(ssh-copy-id -i "$KEY_PATH" -o StrictHostKeyChecking=accept-new "root@$SERVER" 2>&1)
-COPY_STATUS=$?
-set -e
+drain_input() {
+    local rest
+    while IFS= read -r -t 1 rest; do :; done
+}
 
-if [ $COPY_STATUS -ne 0 ]; then
-    print_error "Could not copy the key to root@$SERVER"
-    echo "$COPY_OUTPUT" | grep -vE '^\s*$|^/usr/bin/ssh-copy-id|^INFO:' | sed 's/^/  /'
-    echo "  Check the address, the password, and that root may log in with a password."
-    exit 1
+# Reads a pasted private key into PASTED without showing it. Echo goes off for
+# the whole paste, not line by line: between two hidden reads the terminal
+# shows whatever is still arriving.
+read_pasted_key() {
+    local line complete=""
+    PASTED=""
+    # Off before the first word of the prompt, not after it
+    TTY_STATE=$(stty -g 2>/dev/null || true)
+    [ -z "$TTY_STATE" ] || stty -echo 2>/dev/null || true
+    echo "Paste the private key, everything from -----BEGIN to -----END, then press Enter."
+    echo "It stays hidden: nothing shows as you paste."
+    while IFS= read -r line || [ -n "$line" ]; do
+        line=$(printf '%s' "$line" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+        if [ -z "$PASTED" ]; then
+            case "$line" in
+                "-----BEGIN "*"PRIVATE KEY-----"*) ;;
+                *) break ;;
+            esac
+        fi
+        PASTED+="$line"$'\n'
+        case "$line" in
+            *"-----END "*"PRIVATE KEY-----") complete=1; break ;;
+        esac
+    done
+    # Swallow what else arrives, until a second of silence. After a key: the
+    # Enter pressed on top of a paste that ended in one already, which would
+    # answer the next question. After something that is no key: the rest of
+    # it, which would land in your shell as commands once this script is gone.
+    drain_input
+    [ -n "$complete" ] || PASTED=""
+    PASTED=${PASTED%$'\n'}
+    [ -z "$TTY_STATE" ] || stty "$TTY_STATE" 2>/dev/null || true
+    TTY_STATE=""
+    echo ""
+
+    # Pasted as one line, the line breaks turned into spaces: put them back
+    if [ "$(printf '%s' "$PASTED" | grep -c .)" -eq 1 ]; then
+        PASTED=$(printf '%s' "$PASTED" | awk '{
+            if (!match($0, /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/)) exit
+            head = substr($0, RSTART, RLENGTH); rest = substr($0, RSTART + RLENGTH)
+            if (!match(rest, /-----END [A-Z0-9 ]*PRIVATE KEY-----/)) exit
+            tail = substr(rest, RSTART, RLENGTH); body = substr(rest, 1, RSTART - 1)
+            gsub(/[[:space:]]+/, "\n", body); sub(/^\n/, "", body); sub(/\n$/, "", body)
+            print head; print body; print tail
+        }')
+    fi
+}
+
+# The pasted key becomes this server's key: checked, tried on the server, and
+# only then saved where a key made by this script would be.
+use_pasted_key() {
+    local tmp pub="" old_pub stamp err locked=""
+    read_pasted_key
+    if [ -z "$PASTED" ]; then
+        print_error "That was not a private key. Nothing was saved or changed."
+        echo "  It starts with -----BEGIN OPENSSH PRIVATE KEY----- and ends with -----END"
+        echo "  OPENSSH PRIVATE KEY-----. The line starting with ssh-ed25519 or ssh-rsa is"
+        echo "  the public half, which won't do."
+        exit 1
+    fi
+
+    # In ~/.ssh and named like the connection sockets: gone when the script
+    # exits, however it exits. mktemp makes it readable by you only.
+    tmp=$(mktemp "$HOME/.ssh/.serverus-sshnape-key.XXXXXX")
+    printf '%s\n' "$PASTED" > "$tmp"
+    PASTED=""
+
+    if ! pub=$(ssh-keygen -y -P "" -f "$tmp" 2>/dev/null); then
+        pub=""
+        if ssh-keygen -y -P "" -f "$tmp" 2>&1 | grep -qi "passphrase"; then
+            locked=1
+            echo "This key has a passphrase. The copy kept here is saved without one, like the"
+            echo "keys this script makes: it has to work with nobody there to type it."
+            ssh-keygen -p -N "" -f "$tmp" > /dev/null || true
+            pub=$(ssh-keygen -y -P "" -f "$tmp" 2>/dev/null) || pub=""
+        fi
+    fi
+    if [ -z "$pub" ]; then
+        rm -f "$tmp"
+        if [ -n "$locked" ]; then
+            print_error "Wrong passphrase. Nothing was saved or changed."
+        else
+            print_error "ssh can't read this as a private key. Nothing was saved or changed."
+            echo "  Copy it again, all of it, from -----BEGIN to -----END."
+        fi
+        exit 1
+    fi
+    pub=$(echo "$pub" | awk '{print $1, $2}')
+
+    # A connection of its own, with this key and nothing else
+    if ! err=$(ssh -i "$tmp" -o IdentitiesOnly=yes -o BatchMode=yes -o ControlPath=none \
+            -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 "$LOGIN_USER@$SERVER" true 2>&1 < /dev/null); then
+        rm -f "$tmp"
+        print_error "$LOGIN_USER@$SERVER did not let this key in. Nothing was saved or changed."
+        echo "$err" | grep -vE '^\s*$|^Warning: Permanently added' | tail -2 | sed 's/^/  /'
+        echo "  Check the address, and that this is the key of $LOGIN_USER."
+        if [ "$LOGIN_USER" = root ]; then
+            echo "  Root login turned off there? Log in as your user: ./serverus-sshnape.sh user@$SERVER"
+        fi
+        exit 1
+    fi
+
+    # A different key in its place is moved aside, never deleted
+    if [ -f "$KEY_PATH" ]; then
+        old_pub=$(ssh-keygen -y -P "" -f "$KEY_PATH" 2>/dev/null | awk '{print $1, $2}') || old_pub=""
+        if [ "$old_pub" != "$pub" ]; then
+            stamp=$(date +%s)
+            mv "$KEY_PATH" "$KEY_PATH.backup.$stamp"
+            [ ! -f "$KEY_PATH.pub" ] || mv "$KEY_PATH.pub" "$KEY_PATH.pub.backup.$stamp"
+            echo "  The key that was there is now $KEY_PATH.backup.$stamp"
+        fi
+    fi
+    mv -f "$tmp" "$KEY_PATH"
+    chmod 600 "$KEY_PATH"
+    echo "$pub serverus-sshnape-$SERVER" > "$KEY_PATH.pub"
+    chmod 644 "$KEY_PATH.pub"
+    # An Enter that came late, while the key was being tried
+    drain_input
+    print_success "Key gets in. Saved as $KEY_PATH, readable by you only"
+}
+
+if [ "$GET_IN" = "paste" ]; then
+    use_pasted_key
+elif [ "$GET_IN" = "password" ] || [ "$GET_IN" = "agent" ]; then
+    # A key made just now can't be on the server yet. -f skips ssh-copy-id's
+    # test for that: it logs in to see, and another key of yours getting in
+    # looks to it like this one being installed already.
+    COPY_ARGS=()
+    if [ ! -f "$KEY_PATH" ]; then
+        make_key
+        COPY_ARGS=(-f)
+        print_success "New key: $KEY_PATH"
+    fi
+    # ssh-copy-id logs in the way ssh does: with a key of yours if one gets in,
+    # with the password if not
+    if [ "$GET_IN" = "agent" ]; then
+        echo "ssh already gets in as $LOGIN_USER@$SERVER with a key of yours. Adding this one next to it."
+    else
+        echo "Password of $LOGIN_USER (asked once):"
+    fi
+
+    set +e
+    COPY_OUTPUT=$(ssh-copy-id "${COPY_ARGS[@]}" -i "$KEY_PATH" -o StrictHostKeyChecking=accept-new "$LOGIN_USER@$SERVER" 2>&1)
+    COPY_STATUS=$?
+    set -e
+
+    if [ $COPY_STATUS -ne 0 ]; then
+        print_error "Could not copy the key to $LOGIN_USER@$SERVER"
+        echo "$COPY_OUTPUT" | grep -vE '^\s*$|^/usr/bin/ssh-copy-id|^INFO:' | sed 's/^/  /'
+        echo "  Check the address, the password, and that $LOGIN_USER may log in with a password."
+        echo "  No password login there? Run again and paste an SSH key that gets in."
+        if [ "$LOGIN_USER" = root ]; then
+            echo "  Root login turned off there? Log in as your user: ./serverus-sshnape.sh user@$SERVER"
+        fi
+        exit 1
+    fi
 fi
 
 # -----------------------------------------------------------------------------
 # Test SSH key authentication
 # -----------------------------------------------------------------------------
-if ! ssh -i "$KEY_PATH" "${SSH_MUX[@]}" -o PasswordAuthentication=no -o ConnectTimeout=10 "root@$SERVER" "echo ok" &>/dev/null; then
-    print_error "Key login failed. Nothing was changed; password login still works."
-    echo "  Check ~/.ssh/authorized_keys on the server."
+if ! ssh_login "echo ok" < /dev/null &> /dev/null; then
+    print_error "Key login failed. Nothing was changed; whatever got you in before still does."
+    echo "  Check ~/.ssh/authorized_keys of $LOGIN_USER on the server."
     exit 1
 fi
 
@@ -368,35 +612,51 @@ print_success "Key login works"
 # Update local SSH config
 # -----------------------------------------------------------------------------
 
-SSH_CONFIG="$HOME/.ssh/config"
-BEGIN_MARKER="# BEGIN serverus-sshnape: $SERVER"
-END_MARKER="# END serverus-sshnape: $SERVER"
-
-touch "$SSH_CONFIG"
-
-# Drop any block we wrote previously so re-runs update the key instead of
-# stacking duplicate entries.
-if grep -qxF "$BEGIN_MARKER" "$SSH_CONFIG"; then
-    sed -i.bak "/^${BEGIN_MARKER}$/,/^${END_MARKER}$/d" "$SSH_CONFIG"
-    rm -f "${SSH_CONFIG}.bak"
-elif grep -qxF "Host $SERVER" "$SSH_CONFIG"; then
-    # An unmanaged entry from an older run (or hand-written) - leave it alone.
-    # ssh takes the first value it sees for each option, so that block's
-    # IdentityFile would win over ours anyway.
-    SKIP_SSH_CONFIG=1
-    if awk -v host="Host $SERVER" -v key="$KEY_PATH" '
-        $0 == host { inblock = 1; next }
-        /^[[:space:]]*(Host|Match)[[:space:]]/ { inblock = 0 }
-        inblock && $1 == "IdentityFile" && $2 == key { found = 1 }
-        END { exit !found }' "$SSH_CONFIG"; then
-        print_success "~/.ssh/config: your 'Host $SERVER' entry already uses this key"
-    else
-        print_warning "$SSH_CONFIG already has 'Host $SERVER' with a different key."
-        echo "  Change its IdentityFile to $KEY_PATH, or delete that entry and re-run."
+# Who the key is for in ~/.ssh/config: who you log in as - and root next to
+# them, if root was in there and stays allowed to log in.
+config_users() {
+    local users="$LOGIN_USER"
+    if [ "$LOGIN_USER" != root ] && [ -z "$DISABLE_ROOT" ] && [[ ",$SAVED_USERS," == *,root,* ]]; then
+        users="$users,root"
     fi
-fi
+    echo "$users"
+}
 
-if [ -z "${SKIP_SSH_CONFIG:-}" ]; then
+# Writes the block for this server. Called again when who you log in as
+# changes along the way; does nothing when the block already says so.
+SSH_CONFIG_USERS=""
+SSH_CONFIG_UNMANAGED=""
+sync_ssh_config() {
+    local users
+    users=$(config_users)
+    if [ "$users" = "$SSH_CONFIG_USERS" ] || [ -n "$SSH_CONFIG_UNMANAGED" ]; then
+        return 0
+    fi
+
+    touch "$SSH_CONFIG"
+
+    # Drop any block we wrote previously so re-runs update the key instead of
+    # stacking duplicate entries.
+    if grep -qxF "$BEGIN_MARKER" "$SSH_CONFIG"; then
+        sed -i.bak "/^${BEGIN_MARKER}$/,/^${END_MARKER}$/d" "$SSH_CONFIG"
+        rm -f "${SSH_CONFIG}.bak"
+    elif grep -qxF "Host $SERVER" "$SSH_CONFIG"; then
+        # An unmanaged entry from an older run (or hand-written) - leave it alone.
+        # ssh takes the first value it sees for each option, so that block's
+        # IdentityFile would win over ours anyway.
+        SSH_CONFIG_UNMANAGED=1
+        if awk -v host="Host $SERVER" -v key="$KEY_PATH" '
+            $0 == host { inblock = 1; next }
+            /^[[:space:]]*(Host|Match)[[:space:]]/ { inblock = 0 }
+            inblock && $1 == "IdentityFile" && $2 == key { found = 1 }
+            END { exit !found }' "$SSH_CONFIG"; then
+            print_success "~/.ssh/config: your 'Host $SERVER' entry already uses this key"
+        else
+            print_warning "$SSH_CONFIG already has 'Host $SERVER' with a different key."
+            echo "  Change its IdentityFile to $KEY_PATH, or delete that entry and re-run."
+        fi
+        return 0
+    fi
 
     # Add newline if file exists and doesn't end with one
     if [ -s "$SSH_CONFIG" ]; then
@@ -406,31 +666,37 @@ if [ -z "${SKIP_SSH_CONFIG:-}" ]; then
 
     # Match on host *and* user rather than a plain Host block: you connect the
     # normal way, spelling out who you are - ssh root@$SERVER - instead of
-    # relying on a User line here.
+    # relying on a User line here. The user is also how the next run of this
+    # script knows who to log in as.
     cat >> "$SSH_CONFIG" << EOF
 $BEGIN_MARKER
-# Added $(date +%Y-%m-%d) - connect with: ssh root@$SERVER
-Match host $SERVER user root
+# Added $(date +%Y-%m-%d) - connect with: ssh $LOGIN_USER@$SERVER
+Match host $SERVER user $users
     IdentityFile $KEY_PATH
     IdentitiesOnly yes
 $END_MARKER
 EOF
 
     chmod 600 "$SSH_CONFIG"
-    print_success "~/.ssh/config: ssh root@$SERVER uses this key"
+    SSH_CONFIG_USERS=$users
+    print_success "~/.ssh/config: ssh $LOGIN_USER@$SERVER uses this key"
+}
+
+# Root now; a user comes after the questions below
+NEW_USER=""
+NEW_USER_PASS=""
+DISABLE_ROOT=""
+if [ "$LOGIN_USER" = root ]; then
+    sync_ssh_config
 fi
 
 # -----------------------------------------------------------------------------
-# Run hardening on remote server
+# Root, or a user with sudo
 # -----------------------------------------------------------------------------
-print_step "Server"
 
-# The Telegram and tunnel tokens travel on stdin with the script, not on the
-# command line, where `ps` on the server would show them.
-REMOTE_STATUS=0
-{
-    printf 'TG_TOKEN=%q\nTG_CHAT=%q\nTG_NAME=%q\nCF_TOKEN=%q\n' "$TG_TOKEN" "$TG_CHAT" "$TG_NAME" "$CF_TOKEN"
-    cat << 'REMOTE_SCRIPT'
+# How both scripts that run on the server begin
+remote_head() {
+    cat << 'REMOTE_HEAD'
 #!/bin/bash
 
 set -eE
@@ -472,16 +738,280 @@ if systemctl cat serverus-sshnape-watch.timer > /dev/null 2>&1; then
     trap 'systemctl start serverus-sshnape-watch.timer > /dev/null 2>&1 || true' EXIT
 fi
 
-ok "OS: $PRETTY_NAME"
-
 # A VPS a few minutes old is often still in its own first-boot setup
-# (cloud-init): upgrading every package, installing more. That holds the apt
-# lock on and off for minutes and makes the update step below fail on it.
-# Only waits while it is actually running; capped, so a stuck one can't hang us.
+# (cloud-init): upgrading every package, installing more, adding its users.
+# That holds the apt lock on and off for minutes and makes the update step
+# fail on it. Only waits while it is actually running; capped, so a stuck one
+# can't hang us.
 if command -v cloud-init > /dev/null 2>&1 && cloud-init status 2> /dev/null | grep -q '^status: running'; then
     echo "  The server is still finishing its first-boot setup, waiting for it"
     timeout 600 cloud-init status --wait > /dev/null 2>&1 || true
 fi
+REMOTE_HEAD
+}
+
+# Everything on the server is done as root. Logged in as someone else, that
+# goes through sudo. The script travels on stdin either way, and the sudo
+# password with it, as the first line: sudo reads that one line and leaves the
+# rest to bash. Never in a command line, where `ps` on the server shows it.
+# -k: sudo must not go by a password it remembers, or the line meant for it
+# would reach bash as a command.
+SUDO_PASS=""
+as_root() {
+    local cmd='bash -s'
+    if [ "$LOGIN_USER" != root ]; then
+        if [ -n "$SUDO_PASS" ]; then
+            # sudo's own prompt goes nowhere; what the script says, errors
+            # included, comes out on stdout
+            cmd='sudo -k -S bash -c '\''export HOME=/root SSH_CLIENT="$0"; exec bash -s 2>&1'\'' "$SSH_CLIENT" 2>/dev/null'
+        else
+            cmd='sudo -k -n bash -c '\''export HOME=/root SSH_CLIENT="$0"; exec bash -s'\'' "$SSH_CLIENT"'
+        fi
+    fi
+    {
+        [ "$LOGIN_USER" = root ] || [ -z "$SUDO_PASS" ] || printf '%s\n' "$SUDO_PASS"
+        cat
+    } | ssh_login "$cmd"
+}
+
+# Finds out how sudo works for who we log in as: without a password, or with
+# one, which is then asked for. Goes through as_root, so what is checked is
+# exactly what the setup will run. Leaves the answer of the server in SUDO_OUT:
+# along with the check it says whether root may log in over SSH.
+SUDO_CHECK='echo SUDO_OK; sshd -T 2>/dev/null | grep -i "^permitrootlogin " || true'
+SUDO_OUT=""
+check_sudo() {
+    local pass="$SUDO_PASS" tries=0
+    SUDO_PASS=""
+    SUDO_OUT=$(printf '%s\n' "$SUDO_CHECK" | as_root 2>/dev/null) || true
+    if echo "$SUDO_OUT" | grep -qx "SUDO_OK"; then
+        return 0
+    fi
+    if ! ssh_login "command -v sudo" < /dev/null > /dev/null 2>&1; then
+        print_error "There is no sudo on $SERVER, so $LOGIN_USER can't do the setup."
+        echo "  Log in as root for this: ./serverus-sshnape.sh root@$SERVER"
+        exit 1
+    fi
+    while true; do
+        tries=$((tries + 1))
+        if [ -z "$pass" ]; then
+            IFS= read -rsp "sudo password for $LOGIN_USER (hidden): " pass
+            echo ""
+        fi
+        if [ -n "$pass" ]; then
+            SUDO_PASS=$pass
+            SUDO_OUT=$(printf '%s\n' "$SUDO_CHECK" | as_root 2>&1) || true
+            if echo "$SUDO_OUT" | grep -qx "SUDO_OK"; then
+                return 0
+            fi
+        fi
+        pass=""
+        SUDO_PASS=""
+        if [ "$tries" -ge 3 ]; then
+            print_error "sudo does not work for $LOGIN_USER: wrong password, or $LOGIN_USER may not use sudo."
+            echo "  On the server, as root: usermod -aG sudo $LOGIN_USER"
+            exit 1
+        fi
+        print_warning "sudo did not take that. Once more."
+    done
+}
+
+if [ "$LOGIN_USER" = root ]; then
+    echo ""
+    echo "You are logging in as root. Safer is a user of your own with sudo: root then"
+    echo "can't log in over SSH at all, and root is the name every attacker tries."
+    read -rp "Create a user to use instead of root? (y/n) [n]: " want_user
+    if [ "$want_user" = "y" ] || [ "$want_user" = "Y" ]; then
+        read -rp "Name for the user, like deploy: " NEW_USER
+        if ! [[ "$NEW_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || [ "$NEW_USER" = root ]; then
+            print_error "Not a name for a user: lowercase letters, digits, - and _, a letter first"
+            exit 1
+        fi
+
+        NEW_USER_ID=$(ssh_login "id -u $NEW_USER 2>/dev/null" < /dev/null || true)
+        if [[ "$NEW_USER_ID" =~ ^[0-9]+$ ]]; then
+            if [ "$NEW_USER_ID" -lt 1000 ]; then
+                print_error "$NEW_USER is a system account on the server. Pick another name."
+                exit 1
+            fi
+            echo "$NEW_USER is already on the server. It gets this key and sudo, and a password"
+            echo "typed below replaces the one it has."
+        fi
+
+        echo "A password for sudo, or just Enter for none: sudo then asks for nothing, as it"
+        echo "does for the default user of a cloud image. With a password, $NEW_USER can also log in"
+        echo "on your provider's web console. Over SSH only the key works either way."
+        IFS= read -rsp "sudo password for $NEW_USER (hidden) [Enter: none]: " NEW_USER_PASS
+        echo ""
+        if [ -n "$NEW_USER_PASS" ]; then
+            IFS= read -rsp "Once more: " pass_again
+            echo ""
+            if [ "$NEW_USER_PASS" != "$pass_again" ]; then
+                print_error "The two are not the same. Run again; nothing was changed for $NEW_USER."
+                exit 1
+            fi
+            pass_again=""
+        fi
+
+        print_warning "Root will no longer be able to log in over SSH. You connect with"
+        echo "  ssh $NEW_USER@$SERVER and become root there with: sudo -i"
+    else
+        NEW_USER=""
+    fi
+fi
+
+if [ -n "$NEW_USER" ]; then
+    print_step "User"
+
+    # The user gets the key root has. Only the public half goes to the server.
+    PUBKEY=$(ssh-keygen -y -P "" -f "$KEY_PATH" | awk '{print $1, $2}')
+
+    # The password travels on stdin with the script, like the tokens below
+    USER_STATUS=0
+    {
+        printf 'NEW_USER=%q\nNEW_USER_PASS=%q\nPUBKEY=%q\nKEY_COMMENT=%q\n' \
+            "$NEW_USER" "$NEW_USER_PASS" "$PUBKEY" "serverus-sshnape-$SERVER"
+        remote_head
+        cat << 'REMOTE_USER'
+
+# sudo is not on every minimal image
+if ! command -v sudo > /dev/null 2>&1 || ! command -v visudo > /dev/null 2>&1; then
+    for _ in 1 2 3 4 5 6; do
+        apt-get update < /dev/null > /dev/null 2>&1 && break
+        sleep 10
+    done
+    if ! DEBIAN_FRONTEND=noninteractive apt-get install -y -o DPkg::Lock::Timeout=300 sudo \
+        < /dev/null > /dev/null 2>&1; then
+        fail "Could not install sudo. No user was made."
+        exit 1
+    fi
+fi
+
+if id "$NEW_USER" > /dev/null 2>&1; then
+    if [ "$(id -u "$NEW_USER")" -lt 1000 ]; then
+        fail "$NEW_USER is a system account. No user was made."
+        exit 1
+    fi
+    ok "User $NEW_USER: already here"
+else
+    # No password: useradd leaves the account locked for passwords, the way a
+    # cloud image makes its default user. Keys still get in.
+    useradd --create-home --shell /bin/bash "$NEW_USER"
+    ok "User $NEW_USER: created"
+fi
+
+# A rule of its own rather than the sudo group: it says exactly what was asked
+# for, and comes after the group's rule, so it is the one that counts. Checked
+# by visudo before it goes live - a broken file there breaks sudo for everyone.
+if [ -n "$NEW_USER_PASS" ]; then
+    printf '%s:%s\n' "$NEW_USER" "$NEW_USER_PASS" | chpasswd
+    SUDO_RULE="$NEW_USER ALL=(ALL:ALL) ALL"
+else
+    SUDO_RULE="$NEW_USER ALL=(ALL:ALL) NOPASSWD: ALL"
+fi
+SUDOERS_NEW=$(mktemp)
+printf '# Managed by serverus-sshnape\n%s\n' "$SUDO_RULE" > "$SUDOERS_NEW"
+if ! visudo -cf "$SUDOERS_NEW" > /dev/null 2>&1; then
+    rm -f "$SUDOERS_NEW"
+    fail "The sudo rule for $NEW_USER did not pass visudo. sudo was not changed."
+    exit 1
+fi
+install -m 0440 -o root -g root "$SUDOERS_NEW" "/etc/sudoers.d/90-serverus-sshnape-$NEW_USER"
+rm -f "$SUDOERS_NEW"
+if [ -n "$NEW_USER_PASS" ]; then
+    ok "sudo for $NEW_USER: with its password"
+else
+    ok "sudo for $NEW_USER: without a password"
+fi
+
+# The same key root has. Compared without its comment, so a re-run finds it.
+USER_HOME=$(getent passwd "$NEW_USER" | cut -d: -f6)
+USER_GROUP=$(id -gn "$NEW_USER")
+AUTH_KEYS="$USER_HOME/.ssh/authorized_keys"
+install -d -m 700 -o "$NEW_USER" -g "$USER_GROUP" "$USER_HOME/.ssh"
+touch "$AUTH_KEYS"
+if ! grep -qF -- "$PUBKEY" "$AUTH_KEYS"; then
+    # A last line without its line break would swallow the key
+    if [ -s "$AUTH_KEYS" ] && [ -n "$(tail -c1 "$AUTH_KEYS")" ]; then
+        echo "" >> "$AUTH_KEYS"
+    fi
+    echo "$PUBKEY $KEY_COMMENT" >> "$AUTH_KEYS"
+fi
+chown "$NEW_USER:$USER_GROUP" "$AUTH_KEYS"
+chmod 600 "$AUTH_KEYS"
+
+# With alerts on: the watcher starts reading after this, as it does after the
+# setup itself. A user you just asked for is not news.
+if [ -f /var/lib/serverus-sshnape/audit.since ]; then
+    echo $(( $(date +%s) + 1 )) > /var/lib/serverus-sshnape/audit.since
+fi
+
+REMOTE_USER
+    } | as_root || USER_STATUS=$?
+
+    if [ "$USER_STATUS" -ne 0 ]; then
+        print_error "The user was not set up. Root logs in as before."
+        echo "  Fix what the line above says and run the script again."
+        exit 1
+    fi
+
+    # From here on as the new user. Root is only turned away once this user
+    # has logged in with the key and run sudo - both are checked from here,
+    # the way you will use them.
+    MUX_USERS="$MUX_USERS $NEW_USER"
+    LOGIN_USER=$NEW_USER
+    SUDO_PASS=$NEW_USER_PASS
+    NEW_USER_PASS=""
+    DISABLE_ROOT=1
+    if ! ssh_login "echo ok" < /dev/null &> /dev/null; then
+        print_error "Key login as $NEW_USER failed. Root logs in as before."
+        echo "  Does the server's sshd let the user in? Look for AllowUsers and AllowGroups"
+        echo "  in /etc/ssh/sshd_config there."
+        exit 1
+    fi
+    print_success "Key login works for $NEW_USER"
+fi
+
+if [ "$LOGIN_USER" != root ]; then
+    check_sudo
+    if [ -n "$SUDO_PASS" ]; then
+        print_success "sudo works for $LOGIN_USER, with its password"
+    else
+        print_success "sudo works for $LOGIN_USER, without a password"
+    fi
+
+    # Root over SSH: off already stays off without a question
+    if [ -z "$DISABLE_ROOT" ]; then
+        ROOT_NOW=$(echo "$SUDO_OUT" | awk 'tolower($1) == "permitrootlogin" {print $2; exit}')
+        if [ "$ROOT_NOW" = "no" ]; then
+            DISABLE_ROOT=1
+        else
+            echo "You log in as $LOGIN_USER, so root has no need to log in over SSH."
+            read -rp "Turn off SSH login for root? (y/n) [y]: " off_root
+            if [ "$off_root" != "n" ] && [ "$off_root" != "N" ]; then
+                DISABLE_ROOT=1
+            fi
+        fi
+    fi
+
+    sync_ssh_config
+fi
+
+# -----------------------------------------------------------------------------
+# Run hardening on remote server
+# -----------------------------------------------------------------------------
+print_step "Server"
+
+# The Telegram and tunnel tokens travel on stdin with the script, not on the
+# command line, where `ps` on the server would show them.
+REMOTE_STATUS=0
+{
+    printf 'TG_TOKEN=%q\nTG_CHAT=%q\nTG_NAME=%q\nCF_TOKEN=%q\nLOGIN_USER=%q\nDISABLE_ROOT=%q\n' \
+        "$TG_TOKEN" "$TG_CHAT" "$TG_NAME" "$CF_TOKEN" "$LOGIN_USER" "$DISABLE_ROOT"
+    remote_head
+    cat << 'REMOTE_SCRIPT'
+
+ok "OS: $PRETTY_NAME"
 
 # -------------------------------------------------------------------------
 # Update system
@@ -568,8 +1098,17 @@ set_ssh_option() {
     fi
 }
 
+# Root over SSH: with a key only. Or not at all, when you log in as a user of
+# your own and said so - never while root is the one running this, which
+# sudo's SUDO_USER tells us.
+LOGIN_USER="${LOGIN_USER:-root}"
+ROOT_LOGIN=prohibit-password
+if [ -n "${DISABLE_ROOT:-}" ] && [ "$LOGIN_USER" != root ] && [ "${SUDO_USER:-root}" != root ]; then
+    ROOT_LOGIN=no
+fi
+
 # Apply SSH hardening (ChallengeResponse is the pre-8.7 name for KbdInteractive)
-set_ssh_option "PermitRootLogin" "prohibit-password"
+set_ssh_option "PermitRootLogin" "$ROOT_LOGIN"
 set_ssh_option "PasswordAuthentication" "no"
 set_ssh_option "PermitEmptyPasswords" "no"
 set_ssh_option "ChallengeResponseAuthentication" "no"
@@ -585,9 +1124,9 @@ set_ssh_option "LoginGraceTime" "60"
 # "PasswordAuthentication yes" and silently override the main config (sshd uses
 # the first value it sees). A 00- prefixed drop-in sorts first and wins.
 if [ -d "$SSHD_DROPIN_DIR" ] && grep -qE '^\s*Include\s+/etc/ssh/sshd_config\.d/' "$SSHD_CONFIG"; then
-    cat > "$SSHD_DROPIN" << 'EOF'
+    cat > "$SSHD_DROPIN" << EOF
 # Managed by serverus-sshnape
-PermitRootLogin prohibit-password
+PermitRootLogin $ROOT_LOGIN
 PasswordAuthentication no
 PermitEmptyPasswords no
 KbdInteractiveAuthentication no
@@ -607,25 +1146,39 @@ if ! sshd -t; then
 fi
 
 # Verify the effective config - catches any drop-in still overriding us.
-# -C: as it applies to root connecting from where you are, so a Match block
-# that turns passwords back on is caught too. Plain -T skips Match blocks.
+# -C: as it applies to root and to you, connecting from where you are, so a
+# Match block that turns passwords back on is caught too. Plain -T skips Match
+# blocks.
 SSHD_CLIENT="${SSH_CLIENT%% *}"
-SSHD_EFFECTIVE=$(sshd -T -C "user=root,host=${SSHD_CLIENT:-localhost},addr=${SSHD_CLIENT:-127.0.0.1}" 2>/dev/null || \
-    sshd -T 2>/dev/null || true)
-if ! echo "$SSHD_EFFECTIVE" | grep -qiE '^passwordauthentication\s+no'; then
-    fail "Password auth still on in the effective config - restored the original. Check /etc/ssh/sshd_config.d/"
-    restore_sshd_config
-    exit 1
+sshd_effective() {
+    sshd -T -C "user=$1,host=${SSHD_CLIENT:-localhost},addr=${SSHD_CLIENT:-127.0.0.1}" 2>/dev/null || \
+        sshd -T 2>/dev/null || true
+}
+for SSHD_USER in root "$LOGIN_USER"; do
+    if ! sshd_effective "$SSHD_USER" | grep -qiE '^passwordauthentication\s+no'; then
+        fail "Password auth still on for $SSHD_USER in the effective config - restored the original. Check /etc/ssh/sshd_config.d/"
+        restore_sshd_config
+        exit 1
+    fi
+done
+if [ "$ROOT_LOGIN" = no ]; then
+    ROOT_LOGIN_WANTED='no'
+else
+    ROOT_LOGIN_WANTED='(prohibit-password|without-password)'
 fi
-if ! echo "$SSHD_EFFECTIVE" | grep -qiE '^permitrootlogin\s+(prohibit-password|without-password)'; then
-    fail "PermitRootLogin not key-only in the effective config - restored the original"
+if ! sshd_effective root | grep -qiE "^permitrootlogin\s+$ROOT_LOGIN_WANTED\$"; then
+    fail "PermitRootLogin is not '$ROOT_LOGIN' in the effective config - restored the original"
     restore_sshd_config
     exit 1
 fi
 
 systemctl restart ssh
 rm -f "$SSHD_BACKUP"
-ok "SSH: key only, no passwords"
+if [ "$ROOT_LOGIN" = no ]; then
+    ok "SSH: key only, no passwords, no root login"
+else
+    ok "SSH: key only, no passwords"
+fi
 
 # -------------------------------------------------------------------------
 # Cloudflare Tunnel
@@ -1745,9 +2298,9 @@ fi
 passwd -l root > /dev/null 2>&1
 ok "Root password locked"
 
-# Root isn't always the only way in: cloud images come with a default user
+# You aren't always the only way in: cloud images come with a default user
 # ("debian", "ubuntu"), usually with passwordless sudo
-OTHERS=$(awk -F: '$3 >= 1000 && $3 < 65000 && $7 !~ /(nologin|false)$/ {print $1 ":" $6}' /etc/passwd | \
+OTHERS=$(awk -F: -v me="$LOGIN_USER" '$3 >= 1000 && $3 < 65000 && $1 != me && $7 !~ /(nologin|false)$/ {print $1 ":" $6}' /etc/passwd | \
     while IFS=: read -r ACCOUNT HOME_DIR; do
         if grep -qsE '^[[:space:]]*[^#[:space:]]' "$HOME_DIR/.ssh/authorized_keys" "$HOME_DIR/.ssh/authorized_keys2"; then
             echo "$ACCOUNT"
@@ -2321,7 +2874,7 @@ mkdir -p /var/lib/serverus-sshnape
 echo $(( $(date +%s) + 1 )) > /var/lib/serverus-sshnape/setup-done
 
 REMOTE_SCRIPT
-} | ssh -i "$KEY_PATH" "${SSH_MUX[@]}" "root@$SERVER" bash -s || REMOTE_STATUS=$?
+} | as_root || REMOTE_STATUS=$?
 
 if [ "$REMOTE_STATUS" -ne 0 ]; then
     print_error "Setup stopped before it finished. Every ✔ above is done and stays done."
@@ -2336,12 +2889,12 @@ print_step "Check"
 
 # Drop the connection opened before sshd was restarted, so this check proves the
 # *new* sshd accepts the key. It becomes the master the status check reuses.
-ssh "${SSH_MUX[@]}" -O exit "root@$SERVER" 2>/dev/null || true
-if ssh -i "$KEY_PATH" "${SSH_MUX[@]}" -o PasswordAuthentication=no -o ConnectTimeout=10 "root@$SERVER" "echo 'success'" &>/dev/null; then
-    print_success "ssh root@$SERVER works"
+ssh "${SSH_MUX[@]}" -O exit "$LOGIN_USER@$SERVER" 2>/dev/null || true
+if ssh_login "echo 'success'" < /dev/null &>/dev/null; then
+    print_success "ssh $LOGIN_USER@$SERVER works"
 else
-    print_error "ssh root@$SERVER failed"
-    echo "  The firewall allows 6 connections per 30 seconds. Wait a minute, then: ssh root@$SERVER"
+    print_error "ssh $LOGIN_USER@$SERVER failed"
+    echo "  The firewall allows 6 connections per 30 seconds. Wait a minute, then: ssh $LOGIN_USER@$SERVER"
     echo "  Still no? Password login is off now - use your provider's rescue mode."
     FINAL_FAILED=1
 fi
@@ -2351,7 +2904,7 @@ fi
 # are left: "Permission denied (publickey)". A connection of its own - through
 # the shared one we'd already be logged in.
 AUTH_OFFERED=$(ssh -o ControlPath=none -o BatchMode=yes -o PubkeyAuthentication=no -o ConnectTimeout=10 \
-    "root@$SERVER" true 2>&1 | grep -oE 'Permission denied \([^)]*\)' | head -1 | sed 's/.*(//; s/)$//' || true)
+    "$LOGIN_USER@$SERVER" true 2>&1 | grep -oE 'Permission denied \([^)]*\)' | head -1 | sed 's/.*(//; s/)$//' || true)
 if [ -z "$AUTH_OFFERED" ]; then
     print_warning "Password login: could not verify it is refused"
 elif echo "$AUTH_OFFERED" | grep -qE 'password|keyboard-interactive'; then
@@ -2361,8 +2914,9 @@ else
     print_success "Password login refused (server accepts: $AUTH_OFFERED)"
 fi
 
-# One connection for both checks, not two - see the SSH_MUX note above.
-STATUS_OUT=$(ssh -i "$KEY_PATH" "${SSH_MUX[@]}" -o ConnectTimeout=10 "root@$SERVER" '
+# One connection for both checks, not two - see the SSH_MUX note above. As
+# root, like the setup: ufw tells nobody else its status.
+STATUS_SCRIPT='
     FW=$(ufw status 2>/dev/null | head -1 | sed "s/^Status: //")
     echo "FW=${FW:-unknown}"
     echo "F2B=$(systemctl is-active fail2ban 2>/dev/null || echo unknown)"
@@ -2372,7 +2926,8 @@ STATUS_OUT=$(ssh -i "$KEY_PATH" "${SSH_MUX[@]}" -o ConnectTimeout=10 "root@$SERV
     else
         echo "TUNNEL=off"
     fi
-' 2>/dev/null)
+'
+STATUS_OUT=$(printf '%s\n' "$STATUS_SCRIPT" | as_root 2>/dev/null) || true
 
 FW_STATUS=$(echo "$STATUS_OUT" | sed -n 's/^FW=//p')
 F2B_STATUS=$(echo "$STATUS_OUT" | sed -n 's/^F2B=//p')
@@ -2442,14 +2997,31 @@ fi
 # Print summary
 # -----------------------------------------------------------------------------
 print_step "Done"
-echo "Connect:      ssh root@$SERVER"
+echo "Connect:      ssh $LOGIN_USER@$SERVER"
 echo "Key:          $KEY_PATH"
-echo "On server:    security-check · fail2ban-client status sshd · aureport --login"
+if [ "$LOGIN_USER" = root ]; then
+    echo "On server:    security-check · fail2ban-client status sshd · aureport --login"
+else
+    if [ -n "$DISABLE_ROOT" ]; then
+        echo "Root:         no SSH login. Root shell on the server: sudo -i"
+    else
+        echo "Root:         SSH login with a key still on. Root shell on the server: sudo -i"
+    fi
+    echo "On server:    sudo security-check · sudo fail2ban-client status sshd · sudo aureport --login"
+    if [ -z "$SSH_CONFIG_UNMANAGED" ]; then
+        echo "Run again:    ./serverus-sshnape.sh $SERVER   (it remembers to log in as $LOGIN_USER)"
+    else
+        echo "Run again:    ./serverus-sshnape.sh $LOGIN_USER@$SERVER"
+    fi
+fi
 [ -n "$TELEGRAM" ] && echo "Telegram:     /status, /servers, /reboot, /shutdown, /remove · send-alert \"text\" from your own jobs"
 [ "$TUNNEL_STATUS" = "up" ] && echo "Tunnel:       systemctl status cloudflared · journalctl -u cloudflared"
 echo ""
 echo "1. Back up the key now. It is the only way in; the root password is locked."
 echo "   Password managers store SSH keys (1Password, Bitwarden). Lost it: provider's rescue mode."
+if [ -n "$SUDO_PASS" ]; then
+    echo "   Keep the sudo password of $LOGIN_USER with it: sudo asks for it, and so does this script."
+fi
 echo "2. Add an outside uptime check. A dead server can't text you."
 if [ "$TUNNEL_STATUS" = "up" ] || [ "$TUNNEL_STATUS" = "down" ]; then
     echo "3. Publish container ports on 127.0.0.1 only. Nothing but SSH is open."
